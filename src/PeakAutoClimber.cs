@@ -24,7 +24,7 @@ namespace PeakAutoClimber
         // ---- shared state ----
         private static bool autoClimbEnabled;
         private static bool staminaLocked;
-        private static bool climbStamReduced;
+        private static int climbStamTier; // 0=off, 1=x0.5, 2=x0.3
         private static bool jetpackFuelInfinite;
         private static bool forceMoveUp;
         private static bool forceInteract;
@@ -51,6 +51,7 @@ namespace PeakAutoClimber
         private static MethodInfo releaseWebsMethod;
         private static MethodInfo releaseFlyTrapMethod;
         private static MethodInfo unPassOutMethod;
+        private static MethodInfo toManagedArrayMethod;
 
         private void Awake()
         {
@@ -62,6 +63,26 @@ namespace PeakAutoClimber
             releaseFlyTrapMethod = AccessTools.Method(typeof(CharacterAfflictions), "ReleaseFromFlyTrap");
             unPassOutMethod = AccessTools.Method(typeof(Character), "RPCA_UnPassOut");
             setCurrentTargetMethod = AccessTools.Method(typeof(MushroomZombie), "SetCurrentTarget");
+
+            // StatusSyncData -> byte[] serializer (game's own channel).
+            // Resolved by name: the interface declares static-abstract members (C# 11),
+            // which the C# 5 compiler cannot reference directly.
+            Type ibs = AccessTools.TypeByName("Zorro.Core.Serizalization.IBinarySerializable");
+            if (ibs != null)
+            {
+                MethodInfo tm = ibs.GetMethod("ToManagedArray", BindingFlags.Public | BindingFlags.Static);
+                if (tm != null && tm.IsGenericMethodDefinition)
+                {
+                    try
+                    {
+                        toManagedArrayMethod = tm.MakeGenericMethod(typeof(StatusSyncData));
+                    }
+                    catch (Exception)
+                    {
+                        toManagedArrayMethod = null;
+                    }
+                }
+            }
 
             MethodInfo sample = AccessTools.Method(typeof(CharacterInput), "Sample");
             if (sample != null)
@@ -98,7 +119,7 @@ namespace PeakAutoClimber
                     typeof(AutoClimberPlugin).GetMethod("OnTryJetpackPrefix", BindingFlags.Static | BindingFlags.Public)));
             }
 
-            log.LogInfo("[PeakAutoClimber] v4 loaded. F5=climb-stam F6=climb F9=stamina F10=clear|long=ropegun F11=zombie F12=panacea F8=jetpack U=petrify I=carry O=thorns F7=dump");
+            log.LogInfo("[PeakAutoClimber] v5 loaded. F4=statue F5=climb-stam(0.5/0.3) F6=climb F9=stamina F10=clear|long=ropegun F11=zombie F12=panacea F8=jetpack U=petrify I=carry O=thorns F7=dump");
         }
 
         // ================= Harmony patches =================
@@ -127,7 +148,7 @@ namespace PeakAutoClimber
             }
         }
 
-        // Stamina: F9 = lock (never drains), F5 = reduced drain while climbing (50%).
+        // Stamina: F9 = lock (never drains), F5 = reduced drain while climbing (x0.5 / x0.3).
         public static bool OnUseStaminaPrefix(ref float usage, bool useBonusStamina, bool ignoreAscents, ref bool __result)
         {
             if (staminaLocked)
@@ -140,9 +161,18 @@ namespace PeakAutoClimber
                 __result = true;
                 return false;
             }
-            if (climbStamReduced && IsClimbingSomething())
+            // Only scale positive usage (actual consumption). Never touch negative
+            // usage (recovery paths) - otherwise food/regen effects get weakened.
+            if (climbStamTier > 0 && usage > 0f && IsClimbingSomething())
             {
-                usage *= 0.5f; // halve the climb stamina cost
+                if (climbStamTier == 1)
+                {
+                    usage *= 0.5f;
+                }
+                else
+                {
+                    usage *= 0.3f;
+                }
             }
             return true; // run original with the (possibly scaled) usage
         }
@@ -162,8 +192,10 @@ namespace PeakAutoClimber
             float cur = d.currentStamina;
             if (cur < 0f) d.currentStamina = 0f;
             else if (cur > 1f) d.currentStamina = 1f;
+            // extra stamina (food bonus bar) legitimately stacks above 1 -
+            // only guard against unbounded growth, keep stacking intact.
             if (d.extraStamina < 0f) d.extraStamina = 0f;
-            else if (d.extraStamina > 1f) d.extraStamina = 1f;
+            else if (d.extraStamina > 5f) d.extraStamina = 5f;
         }
 
         public static void OnGetDataPostfix(ref CharacterSyncData __result)
@@ -258,10 +290,17 @@ namespace PeakAutoClimber
             Keyboard kb = Keyboard.current;
             if (kb == null) return;
 
+            if (kb.f4Key.wasPressedThisFrame)
+            {
+                GiveScoutStatue();
+            }
             if (kb.f5Key.wasPressedThisFrame)
             {
-                climbStamReduced = !climbStamReduced;
-                log.LogInfo("[PeakAutoClimber] Climb stamina reduction: " + (climbStamReduced ? "ON (50%)" : "OFF"));
+                climbStamTier = (climbStamTier + 1) % 3;
+                string label = "OFF";
+                if (climbStamTier == 1) label = "x0.5";
+                if (climbStamTier == 2) label = "x0.3";
+                log.LogInfo("[PeakAutoClimber] Climb stamina reduction: " + label);
             }
             if (kb.f6Key.wasPressedThisFrame)
             {
@@ -321,6 +360,47 @@ namespace PeakAutoClimber
             }
         }
 
+        // ================= on-screen state HUD =================
+
+        private void OnGUI()
+        {
+            string s = "";
+            if (autoClimbEnabled) s += "AutoClimb ON\n";
+            if (staminaLocked) s += "StaminaLock ON\n";
+            if (climbStamTier > 0) s += "ClimbStam x" + (climbStamTier == 1 ? "0.5" : "0.3") + "\n";
+            if (jetpackFuelInfinite) s += "Jetpack Fuel INF\n";
+            if (zombieInstance != null)
+            {
+                s += "Zombie -> " + (zombieTarget != null ? zombieTarget.characterName : "?") + "\n";
+            }
+            if (s.Length == 0) return;
+
+            GUIStyle style = new GUIStyle(GUI.skin.label);
+            style.fontSize = 14;
+            style.fontStyle = FontStyle.Bold;
+            style.normal.textColor = Color.white;
+
+            GUIStyle box = new GUIStyle(GUI.skin.box);
+            box.normal.background = MakeTex(2, 2, new Color(0f, 0f, 0f, 0.55f));
+
+            GUILayout.BeginArea(new Rect(12f, 12f, 260f, 140f));
+            GUILayout.BeginVertical(box);
+            GUILayout.Label("PeakAutoClimber", style);
+            GUILayout.Label(s.TrimEnd('\n'), style);
+            GUILayout.EndVertical();
+            GUILayout.EndArea();
+        }
+
+        private static Texture2D MakeTex(int w, int h, Color col)
+        {
+            Texture2D tex = new Texture2D(w, h);
+            Color[] px = new Color[w * h];
+            for (int i = 0; i < px.Length; i++) px[i] = col;
+            tex.SetPixels(px);
+            tex.Apply();
+            return tex;
+        }
+
         // ================= zombie (F11) =================
 
         private void ToggleZombie()
@@ -351,15 +431,9 @@ namespace PeakAutoClimber
             }
             zombieInstance = go.GetComponent<MushroomZombie>();
             zombieTarget = friend;
-            Character me = GetLocalCharacter();
-            if (me != null)
-            {
-                PhotonView zv = go.GetComponent<PhotonView>();
-                if (zv != null)
-                {
-                    zv.RPC("RPC_Arise", RpcTarget.All, me.photonView.ViewID);
-                }
-            }
+            // NOTE: do NOT call RPC_Arise here - it treats the passed character as the
+            // zombie's source and executes FinishZombifying() on them (kills them!).
+            // Forcing the chase state directly is enough to wake and steer the zombie.
             ForceZombieChase();
             log.LogInfo("[PeakAutoClimber] F11: zombie spawned, chasing " + friend.characterName);
         }
@@ -541,11 +615,74 @@ namespace PeakAutoClimber
             log.LogInfo("[PeakAutoClimber] ropegun: spawned " + item.name);
         }
 
+        private void GiveScoutStatue()
+        {
+            Character me = GetLocalCharacter();
+            if (me == null)
+            {
+                log.LogInfo("[PeakAutoClimber] F4: no local character");
+                return;
+            }
+            ItemDatabase db = GetItemDatabase();
+            if (db != null)
+            {
+                Item item = FindItemByName(db, "Scout");
+                if (item == null) item = FindItemByName(db, "Statue");
+                if (item != null)
+                {
+                    ItemDatabase.Add(item);
+                    log.LogInfo("[PeakAutoClimber] F4: spawned " + item.name);
+                    return;
+                }
+            }
+            // Fallback: try instantiating the statue prefab directly at the aim point.
+            try
+            {
+                Camera cam = Camera.main;
+                Vector3 pos = me.Center + Vector3.up * 1f;
+                if (cam != null)
+                {
+                    RaycastHit hit;
+                    if (Physics.Raycast(cam.transform.position, cam.transform.forward, out hit, 30f))
+                    {
+                        pos = hit.point;
+                    }
+                }
+                GameObject go = PhotonNetwork.Instantiate("0_Items/ScoutStatue", pos, Quaternion.identity, 0, null);
+                if (go != null)
+                {
+                    log.LogInfo("[PeakAutoClimber] F4: statue instantiated");
+                    return;
+                }
+            }
+            catch (Exception ex)
+            {
+                log.LogWarning("[PeakAutoClimber] F4 statue fallback failed: " + ex.Message);
+            }
+            log.LogWarning("[PeakAutoClimber] F4: ScoutStatue not found - dumping item names");
+            DumpItemNames();
+        }
+
         // ================= pranks (U / I / O) =================
 
         private Character GetAimedFriend()
         {
-            Camera cam = Camera.main;
+            Camera cam = null;
+            try
+            {
+                if (MainCamera.instance != null)
+                {
+                    cam = MainCamera.instance.GetComponent<Camera>();
+                }
+            }
+            catch (Exception)
+            {
+                cam = null;
+            }
+            if (cam == null)
+            {
+                cam = Camera.main; // fallback
+            }
             if (cam == null) return null;
             RaycastHit hit;
             if (Physics.Raycast(cam.transform.position, cam.transform.forward, out hit, 30f))
@@ -559,13 +696,46 @@ namespace PeakAutoClimber
             return null;
         }
 
+        // Push a status array to every client using the game's own channel
+        // (StatusSyncData -> SyncStatusesRPC), exactly like CharacterAfflictions does.
+        private void PushStatusesToAll(Character friend, float[] statuses)
+        {
+            try
+            {
+                byte[] bytes = null;
+                if (toManagedArrayMethod != null)
+                {
+                    StatusSyncData data = new StatusSyncData();
+                    data.statusList = new List<float>(statuses);
+                    bytes = (byte[])toManagedArrayMethod.Invoke(null, new object[] { data });
+                }
+                if (bytes == null)
+                {
+                    // fallback: raw little-endian int32 count + float32 values
+                    bytes = new byte[4 + statuses.Length * 4];
+                    byte[] count = BitConverter.GetBytes(statuses.Length);
+                    Array.Copy(count, 0, bytes, 0, 4);
+                    for (int i = 0; i < statuses.Length; i++)
+                    {
+                        byte[] f = BitConverter.GetBytes(statuses[i]);
+                        Array.Copy(f, 0, bytes, 4 + i * 4, 4);
+                    }
+                }
+                friend.photonView.RPC("SyncStatusesRPC", RpcTarget.All, bytes);
+            }
+            catch (Exception ex)
+            {
+                log.LogWarning("[PeakAutoClimber] status push failed: " + ex.Message);
+            }
+        }
+
         private void ApplyStatusArray(Character friend, int index, float value)
         {
             CharacterAfflictions aff = friend.refs.afflictions;
             if (aff == null || aff.currentStatuses == null) return;
             float[] arr = (float[])aff.currentStatuses.Clone();
             arr[index] = value;
-            friend.photonView.RPC("RPC_ApplyStatusesFromFloatArray", RpcTarget.All, arr);
+            PushStatusesToAll(friend, arr);
         }
 
         private void TogglePetrifyFriend()
@@ -864,7 +1034,7 @@ namespace PeakAutoClimber
                 + " extra=" + d.extraStamina.ToString("F3")
                 + " fakeStam=" + fakeStam.ToString("F3")
                 + " locked=" + staminaLocked
-                + " climbStamReduced=" + climbStamReduced);
+                + " climbStamTier=" + climbStamTier);
             log.LogInfo("[PeakAutoClimber] zombieActive=" + (zombieInstance != null)
                 + " zombieTarget=" + (zombieTarget != null ? zombieTarget.characterName : "-"));
             Item item = d.currentItem;
