@@ -17,7 +17,7 @@ a zombie that hunts your friends, pranks, item spawning and more.
 |---|---|
 | `F4` | Spawn a **Scout Statue** item (searched before the generic "Scout" match — no more cookies 😄) |
 | `F5` | Toggle **stamina use reduction** — cycles OFF → `x0.7` → `x0.5` → `x0.3` for **all** stamina-consuming actions (climbing, sprinting, jumping, gliding…; never affects food/recovery; ignored while `F9` lock is on; state shown in the on-screen HUD) |
-| `Y` | Cycle **speed multiplier** — `x1` → `x3` → `x6` → `x1` (walk/run force **and** jetpack ascent speed) |
+| `Y` | Cycle **speed multiplier** — walk/run: `x1` → `x1.2` → `x3` → `x6` → `x1`; **jetpack ascent** is boosted independently: `x5` / `x10` / `x20` for the corresponding tiers (HUD shows both) |
 | `P` | Spawn a **Warp Fungus** (throw it, hold the use key, teleport to its landing spot) |
 | `F6` | Toggle **auto-climb** — automatically grabs walls, climbs ropes/vines |
 | `F8` | Spawn an **infinite-fuel jetpack** into your inventory |
