@@ -24,6 +24,7 @@ namespace PeakAutoClimber
         // ---- shared state ----
         private static bool autoClimbEnabled;
         private static bool staminaLocked;
+        private static bool climbStamReduced;
         private static bool jetpackFuelInfinite;
         private static bool forceMoveUp;
         private static bool forceInteract;
@@ -97,7 +98,7 @@ namespace PeakAutoClimber
                     typeof(AutoClimberPlugin).GetMethod("OnTryJetpackPrefix", BindingFlags.Static | BindingFlags.Public)));
             }
 
-            log.LogInfo("[PeakAutoClimber] v4 loaded. F6=climb F9=stamina F10=clear|long=ropegun F11=zombie F12=panacea F8=jetpack U=petrify I=carry O=thorns F7=dump");
+            log.LogInfo("[PeakAutoClimber] v4 loaded. F5=climb-stam F6=climb F9=stamina F10=clear|long=ropegun F11=zombie F12=panacea F8=jetpack U=petrify I=carry O=thorns F7=dump");
         }
 
         // ================= Harmony patches =================
@@ -126,19 +127,31 @@ namespace PeakAutoClimber
             }
         }
 
-        public static bool OnUseStaminaPrefix(float usage, bool useBonusStamina, bool ignoreAscents, ref bool __result)
+        // Stamina: F9 = lock (never drains), F5 = reduced drain while climbing (50%).
+        public static bool OnUseStaminaPrefix(ref float usage, bool useBonusStamina, bool ignoreAscents, ref bool __result)
         {
-            if (!staminaLocked)
+            if (staminaLocked)
             {
-                return true;
-            }
-            if (usage <= 0f)
-            {
-                __result = false;
+                if (usage <= 0f)
+                {
+                    __result = false;
+                    return false;
+                }
+                __result = true;
                 return false;
             }
-            __result = true;
-            return false;
+            if (climbStamReduced && IsClimbingSomething())
+            {
+                usage *= 0.5f; // halve the climb stamina cost
+            }
+            return true; // run original with the (possibly scaled) usage
+        }
+
+        private static bool IsClimbingSomething()
+        {
+            Character c = Character.localCharacter;
+            if (c == null || c.data == null) return false;
+            return c.data.isClimbing || c.data.isRopeClimbing || c.data.isVineClimbing;
         }
 
         public static void OnUpdateVarsFixedPostfix(Character __instance)
@@ -245,6 +258,11 @@ namespace PeakAutoClimber
             Keyboard kb = Keyboard.current;
             if (kb == null) return;
 
+            if (kb.f5Key.wasPressedThisFrame)
+            {
+                climbStamReduced = !climbStamReduced;
+                log.LogInfo("[PeakAutoClimber] Climb stamina reduction: " + (climbStamReduced ? "ON (50%)" : "OFF"));
+            }
             if (kb.f6Key.wasPressedThisFrame)
             {
                 autoClimbEnabled = !autoClimbEnabled;
@@ -845,7 +863,8 @@ namespace PeakAutoClimber
             log.LogInfo("[PeakAutoClimber] stam=" + d.currentStamina.ToString("F3")
                 + " extra=" + d.extraStamina.ToString("F3")
                 + " fakeStam=" + fakeStam.ToString("F3")
-                + " locked=" + staminaLocked);
+                + " locked=" + staminaLocked
+                + " climbStamReduced=" + climbStamReduced);
             log.LogInfo("[PeakAutoClimber] zombieActive=" + (zombieInstance != null)
                 + " zombieTarget=" + (zombieTarget != null ? zombieTarget.characterName : "-"));
             Item item = d.currentItem;

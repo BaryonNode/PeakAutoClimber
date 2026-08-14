@@ -15,6 +15,7 @@ a zombie that hunts your friends, pranks, item spawning and more.
 
 | Key | Function |
 |---|---|
+| `F5` | Toggle **reduced climb stamina cost** — stamina drains at 50% while climbing (subtle; combine with `F9` for "perfect stamina management" acting) |
 | `F6` | Toggle **auto-climb** — automatically grabs walls, climbs ropes/vines |
 | `F8` | Spawn an **infinite-fuel jetpack** into your inventory |
 | `F9` | Toggle **stamina lock** — stamina never drains, bar stays at full, and a **realistic fake stamina curve is synced** to remote players (they see a normal draining/regenerating bar) |
@@ -59,6 +60,8 @@ If your friend uses the **Numberry** mod (the one that shows stamina numbers), g
 
 - `F6` in-game, then stand facing a wall — the character climbs by itself. Ropes and vines
   are grabbed automatically (interact is simulated), stamina is locked while auto-climb is on.
+- `F5` halves stamina drain while climbing — friends will think you just have great stamina
+  management. When `F9` (lock) is on, it takes precedence.
 - `F11` needs a friend in your crosshair (raycast up to 30 m). The zombie spawns ~3 m behind
   them, wakes up, and hunts them — even up walls. Press `F11` again to despawn.
 - `U` / `I` / `O` also target the character in your crosshair. All pranks toggle: press again
