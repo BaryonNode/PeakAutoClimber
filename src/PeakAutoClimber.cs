@@ -24,7 +24,8 @@ namespace PeakAutoClimber
         // ---- shared state ----
         private static bool autoClimbEnabled;
         private static bool staminaLocked;
-        private static int climbStamTier; // 0=off, 1=x0.5, 2=x0.3
+        private static int climbStamTier; // 0=off, 1=x0.7, 2=x0.5, 3=x0.3
+        private static int speedTier;     // 0=x1, 1=x3, 2=x6
         private static bool jetpackFuelInfinite;
         private static bool forceMoveUp;
         private static bool forceInteract;
@@ -33,6 +34,7 @@ namespace PeakAutoClimber
         private static float fakeStam = 1f;
         private static float lastFakeUpdate;
         private static float lastF5Log;
+        private static float jetpackForceBase;
 
         // zombie state
         private static MushroomZombie zombieInstance;
@@ -100,7 +102,22 @@ namespace PeakAutoClimber
                     typeof(AutoClimberPlugin).GetMethod("OnTryJetpackPrefix", BindingFlags.Static | BindingFlags.Public)));
             }
 
-            log.LogInfo("[PeakAutoClimber] v9 loaded. F4=effigy F5=stam-use(0.5/0.3) F6=climb F9=stamina F10=clear|long=ropegun F11=zombie F12=panacea F8=jetpack U=petrify I=carry/launch O=thorns F7=dump");
+            // speed multiplier: walk force + jetpack rise force
+            MethodInfo getMoveForce = AccessTools.Method(typeof(CharacterMovement), "GetMovementForce");
+            if (getMoveForce != null)
+            {
+                harmony.Patch(getMoveForce, null, new HarmonyMethod(
+                    typeof(AutoClimberPlugin).GetMethod("OnGetMovementForcePostfix", BindingFlags.Static | BindingFlags.Public)));
+            }
+            MethodInfo jetpackRpc = AccessTools.Method(typeof(CharacterMovement), "JetpackRPC");
+            if (jetpackRpc != null)
+            {
+                harmony.Patch(jetpackRpc,
+                    new HarmonyMethod(typeof(AutoClimberPlugin).GetMethod("OnJetpackRPCPrefix", BindingFlags.Static | BindingFlags.Public)),
+                    new HarmonyMethod(typeof(AutoClimberPlugin).GetMethod("OnJetpackRPCPostfix", BindingFlags.Static | BindingFlags.Public)));
+            }
+
+            log.LogInfo("[PeakAutoClimber] v10 loaded. F4=effigy F5=stam-use(0.7/0.5/0.3) F6=climb F9=stamina F10=clear|long=hook F11=zombie F12=panacea F8=jetpack Y=speed P=warpfungus U=petrify I=carry/launch O=thorns F7=dump");
         }
 
         // ================= Harmony patches =================
@@ -153,7 +170,9 @@ namespace PeakAutoClimber
             if (climbStamTier <= 0) return;
             if (usage <= 0f) return;
             if (!__instance.IsLocal) return;
-            float factor = (climbStamTier == 1) ? 0.5f : 0.3f;
+            float factor = 0.7f;
+            if (climbStamTier == 2) factor = 0.5f;
+            if (climbStamTier == 3) factor = 0.3f;
             if (Time.time - lastF5Log > 5f)
             {
                 lastF5Log = Time.time;
@@ -168,6 +187,41 @@ namespace PeakAutoClimber
             float cur = d.currentStamina + refund;
             if (cur > 1f) cur = 1f;
             d.currentStamina = cur;
+        }
+
+        // ===== speed multiplier (Y key): walk force + jetpack rise =====
+
+        private static float SpeedMult()
+        {
+            if (speedTier == 1) return 3f;
+            if (speedTier == 2) return 6f;
+            return 1f;
+        }
+
+        public static void OnGetMovementForcePostfix(ref float __result)
+        {
+            if (speedTier > 0)
+            {
+                __result *= SpeedMult();
+            }
+        }
+
+        // Scale the jetpack thrust field while the RPC applies the impulse.
+        public static void OnJetpackRPCPrefix(CharacterMovement __instance)
+        {
+            if (speedTier > 0)
+            {
+                jetpackForceBase = __instance.jetpackForce;
+                __instance.jetpackForce = jetpackForceBase * SpeedMult();
+            }
+        }
+
+        public static void OnJetpackRPCPostfix(CharacterMovement __instance)
+        {
+            if (speedTier > 0)
+            {
+                __instance.jetpackForce = jetpackForceBase;
+            }
         }
 
         private static bool IsClimbingSomething()
@@ -289,11 +343,24 @@ namespace PeakAutoClimber
             }
             if (kb.f5Key.wasPressedThisFrame)
             {
-                climbStamTier = (climbStamTier + 1) % 3;
+                climbStamTier = (climbStamTier + 1) % 4;
                 string label = "OFF";
-                if (climbStamTier == 1) label = "x0.5";
-                if (climbStamTier == 2) label = "x0.3";
+                if (climbStamTier == 1) label = "x0.7";
+                if (climbStamTier == 2) label = "x0.5";
+                if (climbStamTier == 3) label = "x0.3";
                 log.LogInfo("[PeakAutoClimber] Stamina use reduction: " + label + " (all stamina actions)");
+            }
+            if (kb.yKey.wasPressedThisFrame)
+            {
+                speedTier = (speedTier + 1) % 3;
+                string label = "x1";
+                if (speedTier == 1) label = "x3";
+                if (speedTier == 2) label = "x6";
+                log.LogInfo("[PeakAutoClimber] Speed: " + label + " (walk + jetpack)");
+            }
+            if (kb.pKey.wasPressedThisFrame)
+            {
+                GiveWarpFungus();
             }
             if (kb.f6Key.wasPressedThisFrame)
             {
@@ -316,7 +383,7 @@ namespace PeakAutoClimber
                 f10Down = false;
                 if (Time.time - f10DownTime >= 0.6f)
                 {
-                    GiveRopeGun();
+                    GiveRescueHook();
                 }
                 else
                 {
@@ -360,7 +427,17 @@ namespace PeakAutoClimber
             string s = "";
             if (autoClimbEnabled) s += "AutoClimb ON\n";
             if (staminaLocked) s += "StaminaLock ON\n";
-            if (climbStamTier > 0) s += "StamUse x" + (climbStamTier == 1 ? "0.5" : "0.3") + (staminaLocked ? " (locked)" : "") + "\n";
+            if (climbStamTier > 0)
+            {
+                string f = "0.7";
+                if (climbStamTier == 2) f = "0.5";
+                if (climbStamTier == 3) f = "0.3";
+                s += "StamUse x" + f + (staminaLocked ? " (locked)" : "") + "\n";
+            }
+            if (speedTier > 0)
+            {
+                s += "Speed x" + (speedTier == 1 ? "3" : "6") + "\n";
+            }
             if (jetpackFuelInfinite) s += "Jetpack Fuel INF\n";
             if (zombieInstance != null)
             {
@@ -582,30 +659,59 @@ namespace PeakAutoClimber
             log.LogInfo("[PeakAutoClimber] F12: spawned " + item.name);
         }
 
-        private void GiveRopeGun()
+        private void GiveRescueHook()
         {
             Character me = GetLocalCharacter();
             if (me == null)
             {
-                log.LogInfo("[PeakAutoClimber] ropegun: no local character");
+                log.LogInfo("[PeakAutoClimber] hook: no local character");
                 return;
             }
             ItemDatabase db = GetItemDatabase();
             if (db == null)
             {
-                log.LogWarning("[PeakAutoClimber] ropegun: item database not found");
+                log.LogWarning("[PeakAutoClimber] hook: item database not found");
                 return;
             }
-            Item item = FindItemWithComponent<RopeShooter>(db);
+            // The infinite-rescue-hook is a grappling-hook style mobility item.
+            Item item = FindItemByName(db, "RescueHook_Infinite");
+            if (item == null) item = FindItemByName(db, "RescueHook");
+            if (item == null) item = FindItemWithComponent<RopeShooter>(db);
             if (item == null) item = FindItemByName(db, "Rope");
             if (item == null)
             {
-                log.LogWarning("[PeakAutoClimber] ropegun: not found - dumping item names");
+                log.LogWarning("[PeakAutoClimber] hook: not found - dumping item names");
                 DumpItemNames();
                 return;
             }
             ItemDatabase.Add(item);
-            log.LogInfo("[PeakAutoClimber] ropegun: spawned " + item.name);
+            log.LogInfo("[PeakAutoClimber] hook: spawned " + item.name);
+        }
+
+        private void GiveWarpFungus()
+        {
+            Character me = GetLocalCharacter();
+            if (me == null)
+            {
+                log.LogInfo("[PeakAutoClimber] P: no local character");
+                return;
+            }
+            ItemDatabase db = GetItemDatabase();
+            if (db == null)
+            {
+                log.LogWarning("[PeakAutoClimber] P: item database not found");
+                return;
+            }
+            Item item = FindItemByName(db, "WarpFungus");
+            if (item == null) item = FindItemByName(db, "Fungus");
+            if (item == null)
+            {
+                log.LogWarning("[PeakAutoClimber] P: WarpFungus not found - dumping item names");
+                DumpItemNames();
+                return;
+            }
+            ItemDatabase.Add(item);
+            log.LogInfo("[PeakAutoClimber] P: spawned " + item.name);
         }
 
         private void GiveScoutStatue()
@@ -877,22 +983,36 @@ namespace PeakAutoClimber
                 CharacterAfflictions aff = refs.afflictions;
                 if (aff != null)
                 {
-                    // Clear all statuses EXCEPT Curse (a missing curse would be obvious
-                    // to friends). Petrify (index 13) IS cleared - explicit requirement.
+                    // Clear all statuses EXCEPT Curse (5) and Weight (7) - a missing
+                    // curse or a changed weight would be obvious to friends.
+                    // Petrify (index 13) IS cleared - explicit requirement.
                     for (int i = 0; i < 15; i++)
                     {
-                        if (i == 5) continue; // Curse - keep it
+                        if (i == 5 || i == 7) continue; // Curse, Weight - keep them
                         aff.SetStatus((CharacterAfflictions.STATUSTYPE)i, 0f, true);
                     }
-                    // Remove affliction objects, but keep curse-related ones.
+                    // Remove affliction objects, but keep curse-related ones and
+                    // invincibility ones (AfflictionType 14 = invincibility, 16 = milk).
                     List<Peak.Afflictions.Affliction> list = new List<Peak.Afflictions.Affliction>(aff.afflictionList);
                     for (int i = 0; i < list.Count; i++)
                     {
                         Peak.Afflictions.Affliction a = list[i];
+                        try
+                        {
+                            Peak.Afflictions.Affliction.AfflictionType at = a.GetAfflictionType();
+                            if (at == (Peak.Afflictions.Affliction.AfflictionType)14
+                                || at == (Peak.Afflictions.Affliction.AfflictionType)16)
+                            {
+                                continue; // invincibility - keep it
+                            }
+                        }
+                        catch (Exception)
+                        {
+                        }
                         if (a is Peak.Afflictions.Affliction_AdjustStatus
                             && ((Peak.Afflictions.Affliction_AdjustStatus)a).statusType == CharacterAfflictions.STATUSTYPE.Curse)
                         {
-                            continue;
+                            continue; // curse - keep it
                         }
                         aff.RemoveAffliction(a, false, true);
                     }
