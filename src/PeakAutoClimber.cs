@@ -32,6 +32,7 @@ namespace PeakAutoClimber
 
         private static float fakeStam = 1f;
         private static float lastFakeUpdate;
+        private static float lastF5Log;
 
         // zombie state
         private static MushroomZombie zombieInstance;
@@ -51,7 +52,6 @@ namespace PeakAutoClimber
         private static MethodInfo releaseWebsMethod;
         private static MethodInfo releaseFlyTrapMethod;
         private static MethodInfo unPassOutMethod;
-        private static MethodInfo toManagedArrayMethod;
 
         private void Awake()
         {
@@ -63,26 +63,6 @@ namespace PeakAutoClimber
             releaseFlyTrapMethod = AccessTools.Method(typeof(CharacterAfflictions), "ReleaseFromFlyTrap");
             unPassOutMethod = AccessTools.Method(typeof(Character), "RPCA_UnPassOut");
             setCurrentTargetMethod = AccessTools.Method(typeof(MushroomZombie), "SetCurrentTarget");
-
-            // StatusSyncData -> byte[] serializer (game's own channel).
-            // Resolved by name: the interface declares static-abstract members (C# 11),
-            // which the C# 5 compiler cannot reference directly.
-            Type ibs = AccessTools.TypeByName("Zorro.Core.Serizalization.IBinarySerializable");
-            if (ibs != null)
-            {
-                MethodInfo tm = ibs.GetMethod("ToManagedArray", BindingFlags.Public | BindingFlags.Static);
-                if (tm != null && tm.IsGenericMethodDefinition)
-                {
-                    try
-                    {
-                        toManagedArrayMethod = tm.MakeGenericMethod(typeof(StatusSyncData));
-                    }
-                    catch (Exception)
-                    {
-                        toManagedArrayMethod = null;
-                    }
-                }
-            }
 
             MethodInfo sample = AccessTools.Method(typeof(CharacterInput), "Sample");
             if (sample != null)
@@ -119,7 +99,7 @@ namespace PeakAutoClimber
                     typeof(AutoClimberPlugin).GetMethod("OnTryJetpackPrefix", BindingFlags.Static | BindingFlags.Public)));
             }
 
-            log.LogInfo("[PeakAutoClimber] v5 loaded. F4=statue F5=climb-stam(0.5/0.3) F6=climb F9=stamina F10=clear|long=ropegun F11=zombie F12=panacea F8=jetpack U=petrify I=carry O=thorns F7=dump");
+            log.LogInfo("[PeakAutoClimber] v6 loaded. F4=statue F5=climb-stam(0.5/0.3) F6=climb F9=stamina F10=clear|long=ropegun F11=zombie F12=panacea F8=jetpack U=petrify I=carry/launch O=thorns F7=dump");
         }
 
         // ================= Harmony patches =================
@@ -165,6 +145,7 @@ namespace PeakAutoClimber
             // usage (recovery paths) - otherwise food/regen effects get weakened.
             if (climbStamTier > 0 && usage > 0f && IsClimbingSomething())
             {
+                float before = usage;
                 if (climbStamTier == 1)
                 {
                     usage *= 0.5f;
@@ -172,6 +153,11 @@ namespace PeakAutoClimber
                 else
                 {
                     usage *= 0.3f;
+                }
+                if (Time.time - lastF5Log > 5f)
+                {
+                    lastF5Log = Time.time;
+                    log.LogInfo("[PeakAutoClimber] F5: usage " + before.ToString("F3") + " -> " + usage.ToString("F3"));
                 }
             }
             return true; // run original with the (possibly scaled) usage
@@ -367,7 +353,7 @@ namespace PeakAutoClimber
             string s = "";
             if (autoClimbEnabled) s += "AutoClimb ON\n";
             if (staminaLocked) s += "StaminaLock ON\n";
-            if (climbStamTier > 0) s += "ClimbStam x" + (climbStamTier == 1 ? "0.5" : "0.3") + "\n";
+            if (climbStamTier > 0) s += "ClimbStam x" + (climbStamTier == 1 ? "0.5" : "0.3") + (staminaLocked ? " (locked)" : "") + "\n";
             if (jetpackFuelInfinite) s += "Jetpack Fuel INF\n";
             if (zombieInstance != null)
             {
@@ -626,8 +612,10 @@ namespace PeakAutoClimber
             ItemDatabase db = GetItemDatabase();
             if (db != null)
             {
-                Item item = FindItemByName(db, "Scout");
+                // Order matters: "Scout" alone matches "ScoutCookie" - try statue first.
+                Item item = FindItemByName(db, "ScoutStatue");
                 if (item == null) item = FindItemByName(db, "Statue");
+                if (item == null) item = FindItemByName(db, "Scout");
                 if (item != null)
                 {
                     ItemDatabase.Add(item);
@@ -696,32 +684,20 @@ namespace PeakAutoClimber
             return null;
         }
 
-        // Push a status array to every client using the game's own channel
-        // (StatusSyncData -> SyncStatusesRPC), exactly like CharacterAfflictions does.
-        private void PushStatusesToAll(Character friend, float[] statuses)
+        // Push a status array so it applies on the friend's machine.
+        // The game's RPC_ApplyStatusesFromFloatArray requires the SENDER to be the
+        // Master Client - so this only works when YOU host the room.
+        private void PushStatusesMaster(Character friend, float[] statuses)
         {
             try
             {
-                byte[] bytes = null;
-                if (toManagedArrayMethod != null)
+                // apply on our local mirror first (instant visual feedback)
+                CharacterAfflictions aff = friend.refs.afflictions;
+                if (aff != null)
                 {
-                    StatusSyncData data = new StatusSyncData();
-                    data.statusList = new List<float>(statuses);
-                    bytes = (byte[])toManagedArrayMethod.Invoke(null, new object[] { data });
+                    aff.ApplyStatusesFromFloatArray(statuses);
                 }
-                if (bytes == null)
-                {
-                    // fallback: raw little-endian int32 count + float32 values
-                    bytes = new byte[4 + statuses.Length * 4];
-                    byte[] count = BitConverter.GetBytes(statuses.Length);
-                    Array.Copy(count, 0, bytes, 0, 4);
-                    for (int i = 0; i < statuses.Length; i++)
-                    {
-                        byte[] f = BitConverter.GetBytes(statuses[i]);
-                        Array.Copy(f, 0, bytes, 4 + i * 4, 4);
-                    }
-                }
-                friend.photonView.RPC("SyncStatusesRPC", RpcTarget.All, bytes);
+                friend.photonView.RPC("RPC_ApplyStatusesFromFloatArray", RpcTarget.All, statuses);
             }
             catch (Exception ex)
             {
@@ -735,7 +711,7 @@ namespace PeakAutoClimber
             if (aff == null || aff.currentStatuses == null) return;
             float[] arr = (float[])aff.currentStatuses.Clone();
             arr[index] = value;
-            PushStatusesToAll(friend, arr);
+            PushStatusesMaster(friend, arr);
         }
 
         private void TogglePetrifyFriend()
@@ -746,21 +722,10 @@ namespace PeakAutoClimber
                 log.LogInfo("[PeakAutoClimber] U: aim at a friend first");
                 return;
             }
-            bool petrified = false;
-            CharacterAfflictions aff = friend.refs.afflictions;
-            if (aff != null && aff.currentStatuses != null)
-            {
-                petrified = aff.currentStatuses[13] > 0.5f;
-            }
-            ApplyStatusArray(friend, 13, petrified ? 0f : 1f);
-            try
-            {
-                friend.data.SetPetrify(petrified ? 0 : 100);
-            }
-            catch (Exception ex)
-            {
-                log.LogWarning("[PeakAutoClimber] SetPetrify failed: " + ex.Message);
-            }
+            bool petrified = friend.data.petrifyAmount > 0;
+            int amount = petrified ? 0 : 100;
+            // RPC_SyncPetrify has no ownership/master guards - works in any lobby.
+            friend.photonView.RPC("RPC_SyncPetrify", RpcTarget.All, amount);
             log.LogInfo("[PeakAutoClimber] U: " + (petrified ? "unpetrified" : "petrified") + " " + friend.characterName);
         }
 
@@ -773,17 +738,54 @@ namespace PeakAutoClimber
                 log.LogInfo("[PeakAutoClimber] I: aim at a friend first");
                 return;
             }
-            Character carried = me.data.carriedPlayer;
-            if (carried != null && carried == friend)
+            CharacterData fd = friend.data;
+            bool downed = fd != null && (fd.fullyPassedOut || fd.dead);
+            if (downed)
             {
-                me.photonView.RPC("RPCA_Drop", RpcTarget.All, friend.photonView);
-                log.LogInfo("[PeakAutoClimber] I: dropped " + friend.characterName);
+                // Rescue carry (the game only allows carrying downed players)
+                Character carried = me.data.carriedPlayer;
+                if (carried != null && carried == friend)
+                {
+                    me.photonView.RPC("RPCA_Drop", RpcTarget.All, friend.photonView);
+                    log.LogInfo("[PeakAutoClimber] I: dropped " + friend.characterName);
+                }
+                else
+                {
+                    me.photonView.RPC("RPCA_StartCarry", RpcTarget.All, friend.photonView);
+                    log.LogInfo("[PeakAutoClimber] I: carrying " + friend.characterName);
+                }
             }
             else
             {
-                me.photonView.RPC("RPCA_StartCarry", RpcTarget.All, friend.photonView);
-                log.LogInfo("[PeakAutoClimber] I: carrying " + friend.characterName);
+                // Conscious friend: the carry system rejects live players, so launch
+                // them into the sky instead (WarpPlayerRPC has no guards).
+                LaunchFriend(friend);
             }
+        }
+
+        private void LaunchFriend(Character friend)
+        {
+            Vector3 target = friend.Center + Vector3.up * 20f;
+            Camera cam = null;
+            try
+            {
+                if (MainCamera.instance != null) cam = MainCamera.instance.GetComponent<Camera>();
+            }
+            catch (Exception)
+            {
+                cam = null;
+            }
+            if (cam == null) cam = Camera.main;
+            if (cam != null)
+            {
+                RaycastHit hit;
+                if (Physics.Raycast(cam.transform.position, cam.transform.forward, out hit, 30f))
+                {
+                    target = hit.point + Vector3.up * 8f;
+                }
+            }
+            friend.photonView.RPC("WarpPlayerRPC", RpcTarget.All, target, true);
+            log.LogInfo("[PeakAutoClimber] I: launched " + friend.characterName + "!");
         }
 
         private void ToggleThornsFriend()
@@ -798,15 +800,17 @@ namespace PeakAutoClimber
             bool has = aff.physicalThorns != null && aff.physicalThorns.Count > 0;
             if (has)
             {
-                aff.RemoveAllThorns();
                 ApplyStatusArray(friend, 9, 0f);
+                ApplyStatusArray(friend, 11, 0f);
                 log.LogInfo("[PeakAutoClimber] O: thorns removed from " + friend.characterName);
             }
             else
             {
-                aff.AddThorns(0, 6);
-                ApplyStatusArray(friend, 9, 0.6f);
-                log.LogInfo("[PeakAutoClimber] O: thorned " + friend.characterName);
+                float[] arr = (float[])aff.currentStatuses.Clone();
+                arr[9] = 0.6f;  // Thorns
+                arr[11] = 0.8f; // Web
+                PushStatusesMaster(friend, arr);
+                log.LogInfo("[PeakAutoClimber] O: thorned " + friend.characterName + " (status push needs YOU as host)");
             }
         }
 

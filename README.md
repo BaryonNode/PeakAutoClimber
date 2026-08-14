@@ -15,7 +15,8 @@ a zombie that hunts your friends, pranks, item spawning and more.
 
 | Key | Function |
 |---|---|
-| `F5` | Toggle **reduced climb stamina cost** — stamina drains at 50% while climbing (subtle; combine with `F9` for "perfect stamina management" acting) |
+| `F4` | Spawn a **Scout Statue** item (searched before the generic "Scout" match — no more cookies 😄) |
+| `F5` | Toggle **reduced climb stamina cost** — cycles OFF → `x0.5` → `x0.3` (only scales consumption, never food/recovery; ignored while `F9` lock is on; state shown in the on-screen HUD) |
 | `F6` | Toggle **auto-climb** — automatically grabs walls, climbs ropes/vines |
 | `F8` | Spawn an **infinite-fuel jetpack** into your inventory |
 | `F9` | Toggle **stamina lock** — stamina never drains, bar stays at full, and a **realistic fake stamina curve is synced** to remote players (they see a normal draining/regenerating bar) |
@@ -23,9 +24,9 @@ a zombie that hunts your friends, pranks, item spawning and more.
 | `F10` (hold ≥0.6s) | Spawn a **rope gun** (via the game's own item database) |
 | `F11` | Aim at a friend and press: **spawn a zombie that chases them** (it wakes up, climbs walls and re-locks the target every 2 s). Press again: destroy all zombies |
 | `F12` | Spawn a **Panacea** item (cures afflictions) — if not found, all item names are dumped to the log |
-| `U` | **Petrify** / un-petrify the aimed friend (full statue!) |
-| `I` | **Carry** / drop the aimed friend (drop them off a cliff!) |
-| `O` | **Thorns** — stick thorns in the aimed friend / remove them |
+| `U` | **Petrify** / un-petrify the aimed friend (full statue! works in any lobby) |
+| `I` | Aim at a friend: **downed friend → carry them** (rescue); **conscious friend → launch them sky-high** (`WarpPlayerRPC`, no guards — always works) |
+| `O` | **Thorns + webs** on the aimed friend / remove them (status push requires **you** to be the room host) |
 | `F7` | Dump debug state **and the full item-name list** to the log |
 
 ### Companion mod: NumberryHide
