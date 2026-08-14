@@ -100,7 +100,7 @@ namespace PeakAutoClimber
                     typeof(AutoClimberPlugin).GetMethod("OnTryJetpackPrefix", BindingFlags.Static | BindingFlags.Public)));
             }
 
-            log.LogInfo("[PeakAutoClimber] v6 loaded. F4=statue F5=climb-stam(0.5/0.3) F6=climb F9=stamina F10=clear|long=ropegun F11=zombie F12=panacea F8=jetpack U=petrify I=carry/launch O=thorns F7=dump");
+            log.LogInfo("[PeakAutoClimber] v8 loaded. F4=effigy F5=climb-stam(0.5/0.3) F6=climb F9=stamina F10=clear|long=ropegun F11=zombie F12=panacea F8=jetpack U=petrify I=carry/launch O=thorns F7=dump");
         }
 
         // ================= Harmony patches =================
@@ -296,7 +296,7 @@ namespace PeakAutoClimber
                 string label = "OFF";
                 if (climbStamTier == 1) label = "x0.5";
                 if (climbStamTier == 2) label = "x0.3";
-                log.LogInfo("[PeakAutoClimber] Climb stamina reduction: " + label);
+                log.LogInfo("[PeakAutoClimber] Climb stamina reduction: " + label + " (affects CLIMBING only, not sprint)");
             }
             if (kb.f6Key.wasPressedThisFrame)
             {
@@ -639,11 +639,13 @@ namespace PeakAutoClimber
                 }
             }
 
-            // 1) Item database, but ONLY statue-named items (never the cookie).
+            // 1) Item database - the revive statue item is "ScoutEffigy".
             ItemDatabase db = GetItemDatabase();
             if (db != null)
             {
-                Item item = FindItemByName(db, "ScoutStatue");
+                Item item = FindItemByName(db, "ScoutEffigy");
+                if (item == null) item = FindItemByName(db, "Effigy");
+                if (item == null) item = FindItemByName(db, "ScoutStatue");
                 if (item == null) item = FindItemByName(db, "Statue");
                 if (item != null)
                 {
@@ -692,25 +694,29 @@ namespace PeakAutoClimber
 
         private Character GetAimedFriend()
         {
-            Camera cam = null;
+            // Use the game's own camera singleton TRANSFORM for the raycast -
+            // the Camera component is NOT on MainCamera.instance's GameObject
+            // (and the camera is not tagged MainCamera), so GetComponent<Camera>()
+            // and Camera.main both fail here.
+            Transform t = null;
             try
             {
                 if (MainCamera.instance != null)
                 {
-                    cam = MainCamera.instance.GetComponent<Camera>();
+                    t = MainCamera.instance.transform;
                 }
             }
             catch (Exception)
             {
-                cam = null;
+                t = null;
             }
-            if (cam == null)
+            if (t == null && Camera.main != null)
             {
-                cam = Camera.main; // fallback
+                t = Camera.main.transform;
             }
-            if (cam == null) return null;
+            if (t == null) return null;
             RaycastHit hit;
-            if (Physics.Raycast(cam.transform.position, cam.transform.forward, out hit, 30f))
+            if (Physics.Raycast(t.position, t.forward, out hit, 30f))
             {
                 Character ch = hit.transform.GetComponentInParent<Character>();
                 if (ch != null && !ch.IsLocal && ch.IsPlayerControlled)
