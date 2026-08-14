@@ -1,0 +1,9 @@
+# build artifacts
+*.rsp
+numberry-ref.dll
+
+# editor/OS noise
+.vs/
+.idea/
+.DS_Store
+Thumbs.db
