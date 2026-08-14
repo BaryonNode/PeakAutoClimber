@@ -25,7 +25,7 @@ namespace PeakAutoClimber
         private static bool autoClimbEnabled;
         private static bool staminaLocked;
         private static int climbStamTier; // 0=off, 1=x0.7, 2=x0.5, 3=x0.3
-        private static int speedTier;     // 0=x1, 1=x3, 2=x6
+        private static int speedTier;     // 0=x1, 1=x1.2, 2=x3, 3=x6
         private static bool jetpackFuelInfinite;
         private static bool forceMoveUp;
         private static bool forceInteract;
@@ -117,7 +117,7 @@ namespace PeakAutoClimber
                     new HarmonyMethod(typeof(AutoClimberPlugin).GetMethod("OnJetpackRPCPostfix", BindingFlags.Static | BindingFlags.Public)));
             }
 
-            log.LogInfo("[PeakAutoClimber] v10 loaded. F4=effigy F5=stam-use(0.7/0.5/0.3) F6=climb F9=stamina F10=clear|long=hook F11=zombie F12=panacea F8=jetpack Y=speed P=warpfungus U=petrify I=carry/launch O=thorns F7=dump");
+            log.LogInfo("[PeakAutoClimber] v11 loaded. F4=effigy F5=stam-use(0.7/0.5/0.3) F6=climb F9=stamina F10=clear|long=hook F11=zombie F12=panacea F8=jetpack Y=speed(1.2/3/6) P=warpfungus U=petrify I=carry/launch O=thorns F7=dump");
         }
 
         // ================= Harmony patches =================
@@ -191,10 +191,19 @@ namespace PeakAutoClimber
 
         // ===== speed multiplier (Y key): walk force + jetpack rise =====
 
-        private static float SpeedMult()
+        private static float WalkMult()
         {
-            if (speedTier == 1) return 3f;
-            if (speedTier == 2) return 6f;
+            if (speedTier == 1) return 1.2f;
+            if (speedTier == 2) return 3f;
+            if (speedTier == 3) return 6f;
+            return 1f;
+        }
+
+        private static float JetpackMult()
+        {
+            if (speedTier == 1) return 5f;
+            if (speedTier == 2) return 10f;
+            if (speedTier == 3) return 20f;
             return 1f;
         }
 
@@ -202,7 +211,7 @@ namespace PeakAutoClimber
         {
             if (speedTier > 0)
             {
-                __result *= SpeedMult();
+                __result *= WalkMult();
             }
         }
 
@@ -212,7 +221,7 @@ namespace PeakAutoClimber
             if (speedTier > 0)
             {
                 jetpackForceBase = __instance.jetpackForce;
-                __instance.jetpackForce = jetpackForceBase * SpeedMult();
+                __instance.jetpackForce = jetpackForceBase * JetpackMult();
             }
         }
 
@@ -352,11 +361,12 @@ namespace PeakAutoClimber
             }
             if (kb.yKey.wasPressedThisFrame)
             {
-                speedTier = (speedTier + 1) % 3;
+                speedTier = (speedTier + 1) % 4;
                 string label = "x1";
-                if (speedTier == 1) label = "x3";
-                if (speedTier == 2) label = "x6";
-                log.LogInfo("[PeakAutoClimber] Speed: " + label + " (walk + jetpack)");
+                if (speedTier == 1) label = "x1.2";
+                if (speedTier == 2) label = "x3";
+                if (speedTier == 3) label = "x6";
+                log.LogInfo("[PeakAutoClimber] Speed: walk " + label + ", jetpack x" + JetpackMult().ToString("F0"));
             }
             if (kb.pKey.wasPressedThisFrame)
             {
@@ -436,7 +446,10 @@ namespace PeakAutoClimber
             }
             if (speedTier > 0)
             {
-                s += "Speed x" + (speedTier == 1 ? "3" : "6") + "\n";
+                string wl = "x1.2";
+                if (speedTier == 2) wl = "x3";
+                if (speedTier == 3) wl = "x6";
+                s += "Speed " + wl + " (jet x" + JetpackMult().ToString("F0") + ")\n";
             }
             if (jetpackFuelInfinite) s += "Jetpack Fuel INF\n";
             if (zombieInstance != null)
