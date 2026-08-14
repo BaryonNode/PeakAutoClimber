@@ -1,0 +1,869 @@
+// PeakAutoClimber v3 - BepInEx 5 plugin for PEAK (Steam AppID 3527290)
+// v3 adds:
+//  - F11: aim at a friend, press to spawn a zombie that chases them; press again to destroy.
+//  - F12: spawn a Panacea item into your hand (tries candidate prefab names, cycles on repeat).
+//  - F10 short: clear negative statuses; F10 long-press (0.6s): spawn a rope gun.
+//  - U / I / O: petrify / carry-and-drop / thorn your aimed friend (toggle).
+// Hotkeys: F6 auto-climb, F9 stamina lock (fake sync), F7 dump, F8 interact.
+// Compiled with C# 5 (csc.exe) - ASCII source only.
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using BepInEx;
+using BepInEx.Logging;
+using HarmonyLib;
+using Photon.Pun;
+using UnityEngine;
+using UnityEngine.InputSystem;
+
+namespace PeakAutoClimber
+{
+    [BepInPlugin("com.peak.autoclimber", "PeakAutoClimber", "3.0.0")]
+    public class AutoClimberPlugin : BaseUnityPlugin
+    {
+        // ---- shared state ----
+        private static bool autoClimbEnabled;
+        private static bool staminaLocked;
+        private static bool jetpackFuelInfinite;
+        private static bool forceMoveUp;
+        private static bool forceInteract;
+        private static bool forceJump;
+
+        private static float fakeStam = 1f;
+        private static float lastFakeUpdate;
+
+        // zombie state
+        private static MushroomZombie zombieInstance;
+        private static Character zombieTarget;
+        private static MethodInfo setCurrentTargetMethod;
+        private static float zombieRetargetTimer;
+
+        // F10 long-press state
+        private static bool f10Down;
+        private static float f10DownTime;
+
+        private float interactTimer;
+        private float wallTimer;
+
+        private static ManualLogSource log;
+        private static MethodInfo tryToStartWallClimbMethod;
+        private static MethodInfo releaseWebsMethod;
+        private static MethodInfo releaseFlyTrapMethod;
+        private static MethodInfo unPassOutMethod;
+
+        private void Awake()
+        {
+            log = Logger;
+            Harmony harmony = new Harmony("com.peak.autoclimber");
+
+            tryToStartWallClimbMethod = AccessTools.Method(typeof(CharacterClimbing), "TryToStartWallClimb");
+            releaseWebsMethod = AccessTools.Method(typeof(CharacterAfflictions), "ReleaseFromWebs");
+            releaseFlyTrapMethod = AccessTools.Method(typeof(CharacterAfflictions), "ReleaseFromFlyTrap");
+            unPassOutMethod = AccessTools.Method(typeof(Character), "RPCA_UnPassOut");
+            setCurrentTargetMethod = AccessTools.Method(typeof(MushroomZombie), "SetCurrentTarget");
+
+            MethodInfo sample = AccessTools.Method(typeof(CharacterInput), "Sample");
+            if (sample != null)
+            {
+                harmony.Patch(sample, null, new HarmonyMethod(
+                    typeof(AutoClimberPlugin).GetMethod("OnSamplePostfix", BindingFlags.Static | BindingFlags.Public)));
+            }
+
+            MethodInfo useStam = AccessTools.Method(typeof(Character), "UseStamina");
+            if (useStam != null)
+            {
+                harmony.Patch(useStam, new HarmonyMethod(
+                    typeof(AutoClimberPlugin).GetMethod("OnUseStaminaPrefix", BindingFlags.Static | BindingFlags.Public)));
+            }
+
+            MethodInfo updFixed = AccessTools.Method(typeof(Character), "UpdateVariablesFixed");
+            if (updFixed != null)
+            {
+                harmony.Patch(updFixed, null, new HarmonyMethod(
+                    typeof(AutoClimberPlugin).GetMethod("OnUpdateVarsFixedPostfix", BindingFlags.Static | BindingFlags.Public)));
+            }
+
+            MethodInfo getData = AccessTools.Method(typeof(CharacterSyncer), "GetDataToWrite");
+            if (getData != null)
+            {
+                harmony.Patch(getData, null, new HarmonyMethod(
+                    typeof(AutoClimberPlugin).GetMethod("OnGetDataPostfix", BindingFlags.Static | BindingFlags.Public)));
+            }
+
+            MethodInfo tryJetpack = AccessTools.Method(typeof(CharacterMovement), "TryJetpack");
+            if (tryJetpack != null)
+            {
+                harmony.Patch(tryJetpack, new HarmonyMethod(
+                    typeof(AutoClimberPlugin).GetMethod("OnTryJetpackPrefix", BindingFlags.Static | BindingFlags.Public)));
+            }
+
+            log.LogInfo("[PeakAutoClimber] v4 loaded. F6=climb F9=stamina F10=clear|long=ropegun F11=zombie F12=panacea F8=jetpack U=petrify I=carry O=thorns F7=dump");
+        }
+
+        // ================= Harmony patches =================
+
+        public static void OnSamplePostfix(CharacterInput __instance)
+        {
+            if (forceInteract)
+            {
+                __instance.interactWasPressed = true;
+                forceInteract = false;
+            }
+            if (forceJump)
+            {
+                __instance.jumpWasPressed = true;
+                forceJump = false;
+            }
+            if (!autoClimbEnabled) return;
+            if (forceMoveUp)
+            {
+                __instance.movementInput = new Vector2(0f, 1f);
+            }
+            Character c = Character.localCharacter;
+            if (c != null && c.data != null)
+            {
+                c.data.sincePressClimb = 0f;
+            }
+        }
+
+        public static bool OnUseStaminaPrefix(float usage, bool useBonusStamina, bool ignoreAscents, ref bool __result)
+        {
+            if (!staminaLocked)
+            {
+                return true;
+            }
+            if (usage <= 0f)
+            {
+                __result = false;
+                return false;
+            }
+            __result = true;
+            return false;
+        }
+
+        public static void OnUpdateVarsFixedPostfix(Character __instance)
+        {
+            if (!staminaLocked) return;
+            CharacterData d = __instance.data;
+            if (d == null) return;
+            float cur = d.currentStamina;
+            if (cur < 0f) d.currentStamina = 0f;
+            else if (cur > 1f) d.currentStamina = 1f;
+            if (d.extraStamina < 0f) d.extraStamina = 0f;
+            else if (d.extraStamina > 1f) d.extraStamina = 1f;
+        }
+
+        public static void OnGetDataPostfix(ref CharacterSyncData __result)
+        {
+            if (!staminaLocked) return;
+            __result.stammina = fakeStam;
+            __result.extraStammina = 0f;
+        }
+
+        // Infinite jetpack fuel: refill the fuel data entry right before the
+        // game checks/consumes it in TryJetpack.
+        public static bool OnTryJetpackPrefix(ref bool __result)
+        {
+            if (!jetpackFuelInfinite) return true;
+            Character c = Character.localCharacter;
+            if (c == null) return true;
+            try
+            {
+                Player p = c.player;
+                if (p == null || p.backpackSlot == null) return true;
+                ItemInstanceData data = p.backpackSlot.data;
+                if (data == null) return true;
+                FloatItemData fuel;
+                if (data.TryGetDataEntry<FloatItemData>((DataEntryKey)10, out fuel))
+                {
+                    if (fuel.Value < 500f)
+                    {
+                        fuel.Value = 500f;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                log.LogWarning("[PeakAutoClimber] jetpack refill failed: " + ex.Message);
+            }
+            return true;
+        }
+
+        // ================= plugin loop =================
+
+        private void Update()
+        {
+            HandleHotkeys();
+
+            Character c = GetLocalCharacter();
+            if (c == null)
+            {
+                forceMoveUp = false;
+                return;
+            }
+
+            bool wantLock = staminaLocked || autoClimbEnabled;
+            if (wantLock)
+            {
+                TickFakeStamina(c);
+            }
+
+            TickZombie();
+
+            if (!autoClimbEnabled)
+            {
+                forceMoveUp = false;
+                return;
+            }
+
+            TickAutoClimb(c);
+        }
+
+        private void TickFakeStamina(Character c)
+        {
+            CharacterData d = c.data;
+            if (d == null) return;
+            float dt = Time.deltaTime;
+            lastFakeUpdate += dt;
+            if (lastFakeUpdate < 0.05f) return;
+            lastFakeUpdate = 0f;
+
+            bool active = d.isSprinting || d.isClimbing || d.isRopeClimbing || d.isVineClimbing || d.isJumping || d.chargingJump;
+            if (active)
+            {
+                fakeStam -= dt * 0.35f;
+            }
+            else
+            {
+                fakeStam += dt * 0.14f;
+            }
+            fakeStam = Mathf.Clamp01(fakeStam);
+        }
+
+        private void HandleHotkeys()
+        {
+            Keyboard kb = Keyboard.current;
+            if (kb == null) return;
+
+            if (kb.f6Key.wasPressedThisFrame)
+            {
+                autoClimbEnabled = !autoClimbEnabled;
+                log.LogInfo("[PeakAutoClimber] Auto climb: " + (autoClimbEnabled ? "ON" : "OFF"));
+            }
+            if (kb.f9Key.wasPressedThisFrame)
+            {
+                staminaLocked = !staminaLocked;
+                log.LogInfo("[PeakAutoClimber] Stamina lock: " + (staminaLocked ? "ON" : "OFF"));
+            }
+            // F10: short = clear statuses, long = rope gun
+            if (kb.f10Key.wasPressedThisFrame)
+            {
+                f10Down = true;
+                f10DownTime = Time.time;
+            }
+            if (kb.f10Key.wasReleasedThisFrame && f10Down)
+            {
+                f10Down = false;
+                if (Time.time - f10DownTime >= 0.6f)
+                {
+                    GiveRopeGun();
+                }
+                else
+                {
+                    ClearNegativeStatuses();
+                }
+            }
+            if (kb.f11Key.wasPressedThisFrame)
+            {
+                ToggleZombie();
+            }
+            if (kb.f12Key.wasPressedThisFrame)
+            {
+                GivePanacea();
+            }
+            if (kb.uKey.wasPressedThisFrame)
+            {
+                TogglePetrifyFriend();
+            }
+            if (kb.iKey.wasPressedThisFrame)
+            {
+                ToggleCarryFriend();
+            }
+            if (kb.oKey.wasPressedThisFrame)
+            {
+                ToggleThornsFriend();
+            }
+            if (kb.f7Key.wasPressedThisFrame)
+            {
+                DumpState();
+            }
+            if (kb.f8Key.wasPressedThisFrame)
+            {
+                GiveJetpack();
+            }
+        }
+
+        // ================= zombie (F11) =================
+
+        private void ToggleZombie()
+        {
+            if (zombieInstance != null)
+            {
+                if (zombieInstance.gameObject != null)
+                {
+                    PhotonNetwork.Destroy(zombieInstance.gameObject);
+                }
+                zombieInstance = null;
+                zombieTarget = null;
+                log.LogInfo("[PeakAutoClimber] F11: zombie destroyed");
+                return;
+            }
+            Character friend = GetAimedFriend();
+            if (friend == null)
+            {
+                log.LogInfo("[PeakAutoClimber] F11: aim at a friend first");
+                return;
+            }
+            Vector3 spawnPos = friend.Center + Vector3.up * 1.5f - friend.transform.forward * 3f;
+            GameObject go = PhotonNetwork.Instantiate("MushroomZombie_Player", spawnPos, Quaternion.identity, 0, null);
+            if (go == null)
+            {
+                log.LogWarning("[PeakAutoClimber] F11: zombie spawn failed");
+                return;
+            }
+            zombieInstance = go.GetComponent<MushroomZombie>();
+            zombieTarget = friend;
+            Character me = GetLocalCharacter();
+            if (me != null)
+            {
+                PhotonView zv = go.GetComponent<PhotonView>();
+                if (zv != null)
+                {
+                    zv.RPC("RPC_Arise", RpcTarget.All, me.photonView.ViewID);
+                }
+            }
+            ForceZombieChase();
+            log.LogInfo("[PeakAutoClimber] F11: zombie spawned, chasing " + friend.characterName);
+        }
+
+        private void ForceZombieChase()
+        {
+            if (zombieInstance == null || zombieTarget == null) return;
+            try
+            {
+                if (setCurrentTargetMethod != null)
+                {
+                    setCurrentTargetMethod.Invoke(zombieInstance, new object[] { zombieTarget, 15f });
+                }
+                zombieInstance.currentState = MushroomZombie.State.Chasing;
+            }
+            catch (Exception ex)
+            {
+                log.LogWarning("[PeakAutoClimber] zombie force failed: " + ex.Message);
+            }
+        }
+
+        private void TickZombie()
+        {
+            if (zombieInstance == null) return;
+            if (zombieInstance.gameObject == null)
+            {
+                zombieInstance = null;
+                zombieTarget = null;
+                return;
+            }
+            if (zombieTarget == null || zombieTarget.gameObject == null)
+            {
+                PhotonNetwork.Destroy(zombieInstance.gameObject);
+                zombieInstance = null;
+                return;
+            }
+            zombieRetargetTimer += Time.deltaTime;
+            if (zombieRetargetTimer >= 2f)
+            {
+                zombieRetargetTimer = 0f;
+                ForceZombieChase();
+            }
+        }
+
+        // ================= items (F12 / F10 long / F8) =================
+        // Uses the game's own ItemDatabase debug spawner: spawns "0_Items/<name>"
+        // at the camera aim point and picks it up into the hand.
+
+        private void GiveJetpack()
+        {
+            Character me = GetLocalCharacter();
+            if (me == null)
+            {
+                log.LogInfo("[PeakAutoClimber] F8: no local character");
+                return;
+            }
+            ItemDatabase db = GetItemDatabase();
+            if (db == null)
+            {
+                log.LogWarning("[PeakAutoClimber] F8: item database not found");
+                return;
+            }
+            Item item = FindItemWithComponent<JetpackItem>(db);
+            if (item == null) item = FindItemByName(db, "Jetpack");
+            if (item == null)
+            {
+                log.LogWarning("[PeakAutoClimber] F8: jetpack item not found - dumping item names");
+                DumpItemNames();
+                return;
+            }
+            ItemDatabase.Add(item);
+            jetpackFuelInfinite = true;
+            log.LogInfo("[PeakAutoClimber] F8: jetpack spawned (" + item.name + "), infinite fuel ON");
+        }
+
+        private static ItemDatabase GetItemDatabase()
+        {
+            ItemDatabase[] dbs = Resources.FindObjectsOfTypeAll<ItemDatabase>();
+            if (dbs == null || dbs.Length == 0) return null;
+            return dbs[0];
+        }
+
+        private static Item FindItemByName(ItemDatabase db, string namePart)
+        {
+            if (db == null || db.itemLookup == null) return null;
+            foreach (Item it in db.itemLookup.Values)
+            {
+                if (it == null) continue;
+                if (it.name.IndexOf(namePart, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return it;
+                }
+            }
+            return null;
+        }
+
+        private static Item FindItemWithComponent<T>(ItemDatabase db) where T : Component
+        {
+            if (db == null || db.itemLookup == null) return null;
+            foreach (Item it in db.itemLookup.Values)
+            {
+                if (it == null) continue;
+                if (it.GetComponent<T>() != null)
+                {
+                    return it;
+                }
+            }
+            return null;
+        }
+
+        private void DumpItemNames()
+        {
+            ItemDatabase db = GetItemDatabase();
+            if (db == null || db.itemLookup == null)
+            {
+                log.LogInfo("[PeakAutoClimber] no item database");
+                return;
+            }
+            log.LogInfo("[PeakAutoClimber] === ITEMS (" + db.itemLookup.Count + ") ===");
+            foreach (Item it in db.itemLookup.Values)
+            {
+                if (it != null)
+                {
+                    log.LogInfo("[PeakAutoClimber]   item: " + it.name);
+                }
+            }
+        }
+
+        private void GivePanacea()
+        {
+            Character me = GetLocalCharacter();
+            if (me == null)
+            {
+                log.LogInfo("[PeakAutoClimber] F12: no local character");
+                return;
+            }
+            ItemDatabase db = GetItemDatabase();
+            if (db == null)
+            {
+                log.LogWarning("[PeakAutoClimber] F12: item database not found");
+                return;
+            }
+            Item item = FindItemByName(db, "Panacea");
+            if (item == null) item = FindItemByName(db, "Elixir");
+            if (item == null) item = FindItemByName(db, "Cure");
+            if (item == null)
+            {
+                log.LogWarning("[PeakAutoClimber] F12: Panacea item not found - dumping item names");
+                DumpItemNames();
+                return;
+            }
+            ItemDatabase.Add(item);
+            log.LogInfo("[PeakAutoClimber] F12: spawned " + item.name);
+        }
+
+        private void GiveRopeGun()
+        {
+            Character me = GetLocalCharacter();
+            if (me == null)
+            {
+                log.LogInfo("[PeakAutoClimber] ropegun: no local character");
+                return;
+            }
+            ItemDatabase db = GetItemDatabase();
+            if (db == null)
+            {
+                log.LogWarning("[PeakAutoClimber] ropegun: item database not found");
+                return;
+            }
+            Item item = FindItemWithComponent<RopeShooter>(db);
+            if (item == null) item = FindItemByName(db, "Rope");
+            if (item == null)
+            {
+                log.LogWarning("[PeakAutoClimber] ropegun: not found - dumping item names");
+                DumpItemNames();
+                return;
+            }
+            ItemDatabase.Add(item);
+            log.LogInfo("[PeakAutoClimber] ropegun: spawned " + item.name);
+        }
+
+        // ================= pranks (U / I / O) =================
+
+        private Character GetAimedFriend()
+        {
+            Camera cam = Camera.main;
+            if (cam == null) return null;
+            RaycastHit hit;
+            if (Physics.Raycast(cam.transform.position, cam.transform.forward, out hit, 30f))
+            {
+                Character ch = hit.transform.GetComponentInParent<Character>();
+                if (ch != null && !ch.IsLocal && ch.IsPlayerControlled)
+                {
+                    return ch;
+                }
+            }
+            return null;
+        }
+
+        private void ApplyStatusArray(Character friend, int index, float value)
+        {
+            CharacterAfflictions aff = friend.refs.afflictions;
+            if (aff == null || aff.currentStatuses == null) return;
+            float[] arr = (float[])aff.currentStatuses.Clone();
+            arr[index] = value;
+            friend.photonView.RPC("RPC_ApplyStatusesFromFloatArray", RpcTarget.All, arr);
+        }
+
+        private void TogglePetrifyFriend()
+        {
+            Character friend = GetAimedFriend();
+            if (friend == null)
+            {
+                log.LogInfo("[PeakAutoClimber] U: aim at a friend first");
+                return;
+            }
+            bool petrified = false;
+            CharacterAfflictions aff = friend.refs.afflictions;
+            if (aff != null && aff.currentStatuses != null)
+            {
+                petrified = aff.currentStatuses[13] > 0.5f;
+            }
+            ApplyStatusArray(friend, 13, petrified ? 0f : 1f);
+            try
+            {
+                friend.data.SetPetrify(petrified ? 0 : 100);
+            }
+            catch (Exception ex)
+            {
+                log.LogWarning("[PeakAutoClimber] SetPetrify failed: " + ex.Message);
+            }
+            log.LogInfo("[PeakAutoClimber] U: " + (petrified ? "unpetrified" : "petrified") + " " + friend.characterName);
+        }
+
+        private void ToggleCarryFriend()
+        {
+            Character me = GetLocalCharacter();
+            Character friend = GetAimedFriend();
+            if (me == null || friend == null)
+            {
+                log.LogInfo("[PeakAutoClimber] I: aim at a friend first");
+                return;
+            }
+            Character carried = me.data.carriedPlayer;
+            if (carried != null && carried == friend)
+            {
+                me.photonView.RPC("RPCA_Drop", RpcTarget.All, friend.photonView);
+                log.LogInfo("[PeakAutoClimber] I: dropped " + friend.characterName);
+            }
+            else
+            {
+                me.photonView.RPC("RPCA_StartCarry", RpcTarget.All, friend.photonView);
+                log.LogInfo("[PeakAutoClimber] I: carrying " + friend.characterName);
+            }
+        }
+
+        private void ToggleThornsFriend()
+        {
+            Character friend = GetAimedFriend();
+            if (friend == null || friend.refs == null || friend.refs.afflictions == null)
+            {
+                log.LogInfo("[PeakAutoClimber] O: aim at a friend first");
+                return;
+            }
+            CharacterAfflictions aff = friend.refs.afflictions;
+            bool has = aff.physicalThorns != null && aff.physicalThorns.Count > 0;
+            if (has)
+            {
+                aff.RemoveAllThorns();
+                ApplyStatusArray(friend, 9, 0f);
+                log.LogInfo("[PeakAutoClimber] O: thorns removed from " + friend.characterName);
+            }
+            else
+            {
+                aff.AddThorns(0, 6);
+                ApplyStatusArray(friend, 9, 0.6f);
+                log.LogInfo("[PeakAutoClimber] O: thorned " + friend.characterName);
+            }
+        }
+
+        // ================= F10: clear negative statuses =================
+
+        private void ClearNegativeStatuses()
+        {
+            Character c = GetLocalCharacter();
+            if (c == null)
+            {
+                log.LogInfo("[PeakAutoClimber] F10: no local character");
+                return;
+            }
+            CharacterData d = c.data;
+            Character.CharacterRefs refs = c.refs;
+            if (d == null || refs == null)
+            {
+                log.LogInfo("[PeakAutoClimber] F10: no data/refs");
+                return;
+            }
+
+            try
+            {
+                CharacterAfflictions aff = refs.afflictions;
+                if (aff != null)
+                {
+                    for (int i = 0; i < 15; i++)
+                    {
+                        aff.SetStatus((CharacterAfflictions.STATUSTYPE)i, 0f, true);
+                    }
+                    List<Peak.Afflictions.Affliction> list = new List<Peak.Afflictions.Affliction>(aff.afflictionList);
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        aff.RemoveAffliction(list[i], false, true);
+                    }
+                    try
+                    {
+                        if (releaseWebsMethod != null) releaseWebsMethod.Invoke(aff, null);
+                        if (releaseFlyTrapMethod != null) releaseFlyTrapMethod.Invoke(aff, null);
+                    }
+                    catch (Exception ex)
+                    {
+                        log.LogWarning("[PeakAutoClimber] web release failed: " + ex.Message);
+                    }
+                    int guard = 0;
+                    while (aff.physicalThorns.Count > 0 && guard < 20)
+                    {
+                        aff.RemoveThornRPC(0, true);
+                        guard++;
+                    }
+                }
+                d.SetPetrify(0);
+                d.currentStamina = 1f;
+                d.extraStamina = 0f;
+                if (d.fullyPassedOut && unPassOutMethod != null)
+                {
+                    try
+                    {
+                        unPassOutMethod.Invoke(c, null);
+                    }
+                    catch (Exception ex)
+                    {
+                        log.LogWarning("[PeakAutoClimber] UnPassOut failed: " + ex.Message);
+                    }
+                }
+                log.LogInfo("[PeakAutoClimber] F10: statuses cleared");
+            }
+            catch (Exception ex)
+            {
+                log.LogWarning("[PeakAutoClimber] F10 error: " + ex.Message);
+            }
+        }
+
+        // ================= auto climb =================
+
+        private static Character GetLocalCharacter()
+        {
+            Character c = Character.localCharacter;
+            if (c == null) return null;
+            if (!c.IsLocal) return null;
+            return c;
+        }
+
+        private void TickAutoClimb(Character c)
+        {
+            CharacterData data = c.data;
+            Character.CharacterRefs refs = c.refs;
+            if (data == null || refs == null) return;
+
+            forceMoveUp = false;
+
+            if (data.isClimbing)
+            {
+                forceMoveUp = true;
+                return;
+            }
+            if (data.isRopeClimbing)
+            {
+                if (data.ropePercent >= 0.97f) forceJump = true;
+                else forceMoveUp = true;
+                return;
+            }
+            if (data.isVineClimbing)
+            {
+                if (data.vinePercent >= 0.97f) forceJump = true;
+                else forceMoveUp = true;
+                return;
+            }
+
+            interactTimer += Time.deltaTime;
+            wallTimer += Time.deltaTime;
+
+            Vector3 center = c.Center;
+            Vector3 look = data.lookDirection_Flat;
+            look.y = 0f;
+            if (look.sqrMagnitude < 0.0001f)
+            {
+                look = c.transform.forward;
+            }
+            look.Normalize();
+
+            Rope rope = FindNearest<Rope>(center, 3.5f, look);
+            if (rope != null && rope.isClimbable)
+            {
+                TryInteract();
+                forceMoveUp = true;
+                return;
+            }
+
+            JungleVine vine = FindNearest<JungleVine>(center, 3.5f, look);
+            if (vine != null)
+            {
+                TryInteract();
+                forceMoveUp = true;
+                return;
+            }
+
+            ClimbHandle handle = FindNearest<ClimbHandle>(center, 3.5f, look);
+            if (handle != null)
+            {
+                TryInteract();
+                forceMoveUp = true;
+                return;
+            }
+
+            if (wallTimer > 0.3f)
+            {
+                wallTimer = 0f;
+                CharacterClimbing climbing = refs.climbing;
+                if (climbing != null && tryToStartWallClimbMethod != null && climbing.CanClimb())
+                {
+                    try
+                    {
+                        tryToStartWallClimbMethod.Invoke(climbing, new object[] { true, look, true, 2.5f });
+                    }
+                    catch (Exception ex)
+                    {
+                        log.LogWarning("[PeakAutoClimber] TryToStartWallClimb failed: " + ex.Message);
+                    }
+                }
+            }
+
+            RaycastHit hit;
+            if (Physics.Raycast(center, look, out hit, 3f))
+            {
+                forceMoveUp = true;
+            }
+        }
+
+        private void TryInteract()
+        {
+            if (interactTimer > 0.45f)
+            {
+                interactTimer = 0f;
+                forceInteract = true;
+            }
+        }
+
+        private static T FindNearest<T>(Vector3 center, float radius, Vector3 lookDir) where T : Component
+        {
+            T best = null;
+            float bestScore = float.MaxValue;
+            Collider[] cols = Physics.OverlapSphere(center, radius);
+            if (cols == null) return null;
+            for (int i = 0; i < cols.Length; i++)
+            {
+                T comp = cols[i].GetComponentInParent<T>();
+                if (comp == null) continue;
+                Vector3 delta = comp.transform.position - center;
+                float dist = delta.magnitude;
+                if (dist > radius) continue;
+                Vector3 dir = delta / dist;
+                float dot = Vector3.Dot(dir, lookDir);
+                if (dot < 0.15f) continue;
+                float score = dist - dot * 2f;
+                if (score < bestScore)
+                {
+                    bestScore = score;
+                    best = comp;
+                }
+            }
+            return best;
+        }
+
+        private void DumpState()
+        {
+            Character c = GetLocalCharacter();
+            if (c == null)
+            {
+                log.LogInfo("[PeakAutoClimber] no local character");
+                return;
+            }
+            CharacterData d = c.data;
+            if (d == null)
+            {
+                log.LogInfo("[PeakAutoClimber] no character data");
+                return;
+            }
+            log.LogInfo("[PeakAutoClimber] === STATE ===");
+            log.LogInfo("[PeakAutoClimber] pos=" + c.Center.ToString("F2")
+                + " climb=" + d.isClimbing
+                + " rope=" + d.isRopeClimbing
+                + " vine=" + d.isVineClimbing);
+            log.LogInfo("[PeakAutoClimber] stam=" + d.currentStamina.ToString("F3")
+                + " extra=" + d.extraStamina.ToString("F3")
+                + " fakeStam=" + fakeStam.ToString("F3")
+                + " locked=" + staminaLocked);
+            log.LogInfo("[PeakAutoClimber] zombieActive=" + (zombieInstance != null)
+                + " zombieTarget=" + (zombieTarget != null ? zombieTarget.characterName : "-"));
+            Item item = d.currentItem;
+            if (item != null)
+            {
+                log.LogInfo("[PeakAutoClimber] heldItem=" + item.gameObject.name);
+            }
+            DumpItemNames();
+            CharacterInput input = c.input;
+            CharacterClimbing climbing = (c.refs != null) ? c.refs.climbing : null;
+            if (input != null)
+            {
+                log.LogInfo("[PeakAutoClimber] movementInput=" + input.movementInput.ToString("F2"));
+            }
+            if (climbing != null)
+            {
+                log.LogInfo("[PeakAutoClimber] playerSlide=" + climbing.playerSlide.ToString("F2"));
+            }
+        }
+    }
+}
