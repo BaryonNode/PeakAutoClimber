@@ -16,12 +16,14 @@ a zombie that hunts your friends, pranks, item spawning and more.
 | Key | Function |
 |---|---|
 | `F4` | Spawn a **Scout Statue** item (searched before the generic "Scout" match — no more cookies 😄) |
-| `F5` | Toggle **stamina use reduction** — cycles OFF → `x0.5` → `x0.3` for **all** stamina-consuming actions (climbing, sprinting, jumping, gliding…; never affects food/recovery; ignored while `F9` lock is on; state shown in the on-screen HUD) |
+| `F5` | Toggle **stamina use reduction** — cycles OFF → `x0.7` → `x0.5` → `x0.3` for **all** stamina-consuming actions (climbing, sprinting, jumping, gliding…; never affects food/recovery; ignored while `F9` lock is on; state shown in the on-screen HUD) |
+| `Y` | Cycle **speed multiplier** — `x1` → `x3` → `x6` → `x1` (walk/run force **and** jetpack ascent speed) |
+| `P` | Spawn a **Warp Fungus** (throw it, hold the use key, teleport to its landing spot) |
 | `F6` | Toggle **auto-climb** — automatically grabs walls, climbs ropes/vines |
 | `F8` | Spawn an **infinite-fuel jetpack** into your inventory |
 | `F9` | Toggle **stamina lock** — stamina never drains, bar stays at full, and a **realistic fake stamina curve is synced** to remote players (they see a normal draining/regenerating bar) |
-| `F10` (tap) | **Clear all negative statuses** (injury, poison, webs, thorns, petrify, …) + refill stamina + wake up — **keeps the Curse status and the bonus-stamina bar** so friends don't notice |
-| `F10` (hold ≥0.6s) | Spawn a **rope gun** (via the game's own item database) |
+| `F10` (hold ≥0.6s) | Spawn an **infinite Rescue Hook** (grappling-hook mobility tool) |
+| `F10` (tap) | **Clear all negative statuses** (injury, poison, webs, thorns, petrify, …) + refill stamina + wake up — **keeps the Curse status, the Weight status, the bonus-stamina bar and invincibility** so friends don't notice |
 | `F11` | Aim at a friend and press: **spawn a zombie that chases them** (it wakes up, climbs walls and re-locks the target every 2 s). Press again: destroy all zombies |
 | `F12` | Spawn a **Panacea** item (cures afflictions) — if not found, all item names are dumped to the log |
 | `U` | **Petrify** / un-petrify the aimed friend (full statue! works in any lobby) |
