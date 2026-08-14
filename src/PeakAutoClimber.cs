@@ -74,8 +74,9 @@ namespace PeakAutoClimber
             MethodInfo useStam = AccessTools.Method(typeof(Character), "UseStamina");
             if (useStam != null)
             {
-                harmony.Patch(useStam, new HarmonyMethod(
-                    typeof(AutoClimberPlugin).GetMethod("OnUseStaminaPrefix", BindingFlags.Static | BindingFlags.Public)));
+                harmony.Patch(useStam,
+                    new HarmonyMethod(typeof(AutoClimberPlugin).GetMethod("OnUseStaminaPrefix", BindingFlags.Static | BindingFlags.Public)),
+                    new HarmonyMethod(typeof(AutoClimberPlugin).GetMethod("OnUseStaminaPostfix", BindingFlags.Static | BindingFlags.Public)));
             }
 
             MethodInfo updFixed = AccessTools.Method(typeof(Character), "UpdateVariablesFixed");
@@ -128,8 +129,10 @@ namespace PeakAutoClimber
             }
         }
 
-        // Stamina: F9 = lock (never drains), F5 = reduced drain while climbing (x0.5 / x0.3).
-        public static bool OnUseStaminaPrefix(ref float usage, bool useBonusStamina, bool ignoreAscents, ref bool __result)
+        // Stamina: F9 = lock (never drains). F5 = reduced drain while climbing,
+        // implemented as a POSTFIX REFUND (game consumes normally, we give back the
+        // saved portion) - avoids any ref-parameter quirks in the Harmony prefix.
+        public static bool OnUseStaminaPrefix(float usage, bool useBonusStamina, bool ignoreAscents, ref bool __result)
         {
             if (staminaLocked)
             {
@@ -141,26 +144,33 @@ namespace PeakAutoClimber
                 __result = true;
                 return false;
             }
-            // Only scale positive usage (actual consumption). Never touch negative
-            // usage (recovery paths) - otherwise food/regen effects get weakened.
-            if (climbStamTier > 0 && usage > 0f && IsClimbingSomething())
+            return true; // run original
+        }
+
+        public static void OnUseStaminaPostfix(Character __instance, float usage, bool useBonusStamina, bool ignoreAscents, bool __result)
+        {
+            if (!__result) return;
+            if (climbStamTier <= 0) return;
+            if (usage <= 0f) return;
+            if (!__instance.IsLocal) return;
+            bool climbing = IsClimbingSomething();
+            float factor = (climbStamTier == 1) ? 0.5f : 0.3f;
+            if (Time.time - lastF5Log > 5f)
             {
-                float before = usage;
-                if (climbStamTier == 1)
-                {
-                    usage *= 0.5f;
-                }
-                else
-                {
-                    usage *= 0.3f;
-                }
-                if (Time.time - lastF5Log > 5f)
-                {
-                    lastF5Log = Time.time;
-                    log.LogInfo("[PeakAutoClimber] F5: usage " + before.ToString("F3") + " -> " + usage.ToString("F3"));
-                }
+                lastF5Log = Time.time;
+                log.LogInfo("[PeakAutoClimber] F5 diag: tier=" + climbStamTier
+                    + " climbing=" + climbing
+                    + " usage=" + usage.ToString("F4")
+                    + " factor=" + factor.ToString("F2"));
             }
-            return true; // run original with the (possibly scaled) usage
+            if (!climbing) return;
+            float refund = usage * (1f - factor);
+            if (refund <= 0f) return;
+            CharacterData d = __instance.data;
+            if (d == null) return;
+            float cur = d.currentStamina + refund;
+            if (cur > 1f) cur = 1f;
+            d.currentStamina = cur;
         }
 
         private static bool IsClimbingSomething()
@@ -609,45 +619,72 @@ namespace PeakAutoClimber
                 log.LogInfo("[PeakAutoClimber] F4: no local character");
                 return;
             }
+            Vector3 spawnPos = me.Center + Vector3.up * 1f;
+            Camera cam = null;
+            try
+            {
+                if (MainCamera.instance != null) cam = MainCamera.instance.GetComponent<Camera>();
+            }
+            catch (Exception)
+            {
+                cam = null;
+            }
+            if (cam == null) cam = Camera.main;
+            if (cam != null)
+            {
+                RaycastHit hit;
+                if (Physics.Raycast(cam.transform.position, cam.transform.forward, out hit, 30f))
+                {
+                    spawnPos = hit.point + Vector3.up * 0.3f;
+                }
+            }
+
+            // 1) Item database, but ONLY statue-named items (never the cookie).
             ItemDatabase db = GetItemDatabase();
             if (db != null)
             {
-                // Order matters: "Scout" alone matches "ScoutCookie" - try statue first.
                 Item item = FindItemByName(db, "ScoutStatue");
                 if (item == null) item = FindItemByName(db, "Statue");
-                if (item == null) item = FindItemByName(db, "Scout");
                 if (item != null)
                 {
                     ItemDatabase.Add(item);
-                    log.LogInfo("[PeakAutoClimber] F4: spawned " + item.name);
+                    log.LogInfo("[PeakAutoClimber] F4: spawned item " + item.name);
                     return;
                 }
             }
-            // Fallback: try instantiating the statue prefab directly at the aim point.
+
+            // 2) The statue is likely a level PROP (not an item) - clone a loaded prefab.
             try
             {
-                Camera cam = Camera.main;
-                Vector3 pos = me.Center + Vector3.up * 1f;
-                if (cam != null)
+                Peak.ScoutStatue[] statues = Resources.FindObjectsOfTypeAll<Peak.ScoutStatue>();
+                if (statues != null && statues.Length > 0)
                 {
-                    RaycastHit hit;
-                    if (Physics.Raycast(cam.transform.position, cam.transform.forward, out hit, 30f))
+                    GameObject prefabGo = null;
+                    for (int i = 0; i < statues.Length; i++)
                     {
-                        pos = hit.point;
+                        if (statues[i] != null && statues[i].gameObject != null)
+                        {
+                            prefabGo = statues[i].gameObject;
+                            break;
+                        }
                     }
-                }
-                GameObject go = PhotonNetwork.Instantiate("0_Items/ScoutStatue", pos, Quaternion.identity, 0, null);
-                if (go != null)
-                {
-                    log.LogInfo("[PeakAutoClimber] F4: statue instantiated");
-                    return;
+                    if (prefabGo != null)
+                    {
+                        GameObject clone = UnityEngine.Object.Instantiate(prefabGo, spawnPos, Quaternion.identity);
+                        if (clone != null)
+                        {
+                            log.LogInfo("[PeakAutoClimber] F4: statue cloned at aim point");
+                            return;
+                        }
+                    }
                 }
             }
             catch (Exception ex)
             {
-                log.LogWarning("[PeakAutoClimber] F4 statue fallback failed: " + ex.Message);
+                log.LogWarning("[PeakAutoClimber] F4 statue clone failed: " + ex.Message);
             }
-            log.LogWarning("[PeakAutoClimber] F4: ScoutStatue not found - dumping item names");
+
+            log.LogWarning("[PeakAutoClimber] F4: ScoutStatue not found anywhere - dumping item names (press F7 for the list too)");
             DumpItemNames();
         }
 
@@ -765,7 +802,7 @@ namespace PeakAutoClimber
 
         private void LaunchFriend(Character friend)
         {
-            Vector3 target = friend.Center + Vector3.up * 20f;
+            Vector3 target = friend.Center + Vector3.up * 10f;
             Camera cam = null;
             try
             {
@@ -781,11 +818,11 @@ namespace PeakAutoClimber
                 RaycastHit hit;
                 if (Physics.Raycast(cam.transform.position, cam.transform.forward, out hit, 30f))
                 {
-                    target = hit.point + Vector3.up * 8f;
+                    target = hit.point + Vector3.up * 4f;
                 }
             }
             friend.photonView.RPC("WarpPlayerRPC", RpcTarget.All, target, true);
-            log.LogInfo("[PeakAutoClimber] I: launched " + friend.characterName + "!");
+            log.LogInfo("[PeakAutoClimber] I: launched " + friend.characterName + " to " + target.ToString("F1"));
         }
 
         private void ToggleThornsFriend()
