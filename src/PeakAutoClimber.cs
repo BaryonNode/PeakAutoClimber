@@ -100,7 +100,7 @@ namespace PeakAutoClimber
                     typeof(AutoClimberPlugin).GetMethod("OnTryJetpackPrefix", BindingFlags.Static | BindingFlags.Public)));
             }
 
-            log.LogInfo("[PeakAutoClimber] v8 loaded. F4=effigy F5=climb-stam(0.5/0.3) F6=climb F9=stamina F10=clear|long=ropegun F11=zombie F12=panacea F8=jetpack U=petrify I=carry/launch O=thorns F7=dump");
+            log.LogInfo("[PeakAutoClimber] v9 loaded. F4=effigy F5=stam-use(0.5/0.3) F6=climb F9=stamina F10=clear|long=ropegun F11=zombie F12=panacea F8=jetpack U=petrify I=carry/launch O=thorns F7=dump");
         }
 
         // ================= Harmony patches =================
@@ -129,9 +129,9 @@ namespace PeakAutoClimber
             }
         }
 
-        // Stamina: F9 = lock (never drains). F5 = reduced drain while climbing,
-        // implemented as a POSTFIX REFUND (game consumes normally, we give back the
-        // saved portion) - avoids any ref-parameter quirks in the Harmony prefix.
+        // Stamina: F9 = lock (never drains). F5 = reduced drain for ALL
+        // stamina-consuming actions, implemented as a POSTFIX REFUND (game consumes
+        // normally, we give back the saved portion).
         public static bool OnUseStaminaPrefix(float usage, bool useBonusStamina, bool ignoreAscents, ref bool __result)
         {
             if (staminaLocked)
@@ -153,17 +153,14 @@ namespace PeakAutoClimber
             if (climbStamTier <= 0) return;
             if (usage <= 0f) return;
             if (!__instance.IsLocal) return;
-            bool climbing = IsClimbingSomething();
             float factor = (climbStamTier == 1) ? 0.5f : 0.3f;
             if (Time.time - lastF5Log > 5f)
             {
                 lastF5Log = Time.time;
                 log.LogInfo("[PeakAutoClimber] F5 diag: tier=" + climbStamTier
-                    + " climbing=" + climbing
                     + " usage=" + usage.ToString("F4")
                     + " factor=" + factor.ToString("F2"));
             }
-            if (!climbing) return;
             float refund = usage * (1f - factor);
             if (refund <= 0f) return;
             CharacterData d = __instance.data;
@@ -296,7 +293,7 @@ namespace PeakAutoClimber
                 string label = "OFF";
                 if (climbStamTier == 1) label = "x0.5";
                 if (climbStamTier == 2) label = "x0.3";
-                log.LogInfo("[PeakAutoClimber] Climb stamina reduction: " + label + " (affects CLIMBING only, not sprint)");
+                log.LogInfo("[PeakAutoClimber] Stamina use reduction: " + label + " (all stamina actions)");
             }
             if (kb.f6Key.wasPressedThisFrame)
             {
@@ -363,7 +360,7 @@ namespace PeakAutoClimber
             string s = "";
             if (autoClimbEnabled) s += "AutoClimb ON\n";
             if (staminaLocked) s += "StaminaLock ON\n";
-            if (climbStamTier > 0) s += "ClimbStam x" + (climbStamTier == 1 ? "0.5" : "0.3") + (staminaLocked ? " (locked)" : "") + "\n";
+            if (climbStamTier > 0) s += "StamUse x" + (climbStamTier == 1 ? "0.5" : "0.3") + (staminaLocked ? " (locked)" : "") + "\n";
             if (jetpackFuelInfinite) s += "Jetpack Fuel INF\n";
             if (zombieInstance != null)
             {
@@ -880,14 +877,24 @@ namespace PeakAutoClimber
                 CharacterAfflictions aff = refs.afflictions;
                 if (aff != null)
                 {
+                    // Clear all statuses EXCEPT Curse (a missing curse would be obvious
+                    // to friends). Petrify (index 13) IS cleared - explicit requirement.
                     for (int i = 0; i < 15; i++)
                     {
+                        if (i == 5) continue; // Curse - keep it
                         aff.SetStatus((CharacterAfflictions.STATUSTYPE)i, 0f, true);
                     }
+                    // Remove affliction objects, but keep curse-related ones.
                     List<Peak.Afflictions.Affliction> list = new List<Peak.Afflictions.Affliction>(aff.afflictionList);
                     for (int i = 0; i < list.Count; i++)
                     {
-                        aff.RemoveAffliction(list[i], false, true);
+                        Peak.Afflictions.Affliction a = list[i];
+                        if (a is Peak.Afflictions.Affliction_AdjustStatus
+                            && ((Peak.Afflictions.Affliction_AdjustStatus)a).statusType == CharacterAfflictions.STATUSTYPE.Curse)
+                        {
+                            continue;
+                        }
+                        aff.RemoveAffliction(a, false, true);
                     }
                     try
                     {
@@ -907,7 +914,7 @@ namespace PeakAutoClimber
                 }
                 d.SetPetrify(0);
                 d.currentStamina = 1f;
-                d.extraStamina = 0f;
+                // extraStamina (food bonus bar) intentionally NOT touched.
                 if (d.fullyPassedOut && unPassOutMethod != null)
                 {
                     try
